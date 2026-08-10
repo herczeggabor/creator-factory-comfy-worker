@@ -1,0 +1,29 @@
+FROM vastai/pytorch:2.6.0-cuda-12.6.3-py312
+
+USER root
+
+ARG COMFYUI_VERSION=v0.28.0
+
+WORKDIR /opt/workspace-internal
+
+RUN git clone \
+    --depth 1 \
+    --branch ${COMFYUI_VERSION} \
+    https://github.com/Comfy-Org/ComfyUI.git \
+    /opt/workspace-internal/ComfyUI
+
+RUN /venv/main/bin/python \
+    -m pip install \
+    --no-cache-dir \
+    -r /opt/workspace-internal/ComfyUI/requirements.txt
+
+COPY worker.py \
+    /opt/workspace-internal/worker.py
+
+RUN /venv/main/bin/python \
+    -m py_compile \
+    /opt/workspace-internal/worker.py
+
+LABEL org.opencontainers.image.description="Creator Factory prebuilt ComfyUI GPU worker"
+
+WORKDIR /opt/workspace-internal
