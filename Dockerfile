@@ -23,11 +23,17 @@ COPY worker.py \
 COPY flux_worker.py \
     /opt/workspace-internal/flux_worker.py
 
+COPY batch_worker.py \
+    /opt/workspace-internal/batch_worker.py
+
 RUN /venv/main/bin/python \
     -m py_compile \
     /opt/workspace-internal/worker.py \
-    /opt/workspace-internal/flux_worker.py
+    /opt/workspace-internal/flux_worker.py \
+    /opt/workspace-internal/batch_worker.py
 
-LABEL org.opencontainers.image.description="Creator Factory ComfyUI and FLUX.2 Klein 9B GPU worker"
+LABEL \
+  org.opencontainers.image.description="Creator Factory ComfyUI FLUX.2 Klein 9B batch worker" \
+  org.opencontainers.image.version="0.3.0"
 
 WORKDIR /opt/workspace-internal
