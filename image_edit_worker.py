@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 COMFY_URL = "http://127.0.0.1:8188"
 
 
@@ -109,6 +109,7 @@ def download_verified(
     url: str,
     expected_sha256: str,
     destination: Path,
+    progress_name: str,
 ) -> dict[str, Any]:
     expected_sha256 = (
         expected_sha256
@@ -158,10 +159,23 @@ def download_verified(
         f"Downloading {destination.name}"
     )
 
+    progress(
+        f"DOWNLOAD_{progress_name}_START",
+        filename=destination.name,
+    )
+
     with urllib.request.urlopen(
         request,
         timeout=180,
     ) as response:
+
+        total_bytes = int(
+            response.headers.get(
+                "Content-Length",
+                "0",
+            )
+            or 0
+        )
 
         with temporary.open("wb") as output:
             while True:
@@ -181,6 +195,13 @@ def download_verified(
                     log(
                         f"{destination.name}: "
                         f"{downloaded / 1024**3:.1f} GiB"
+                    )
+
+                    progress(
+                        f"DOWNLOAD_{progress_name}_PROGRESS",
+                        filename=destination.name,
+                        downloaded_bytes=downloaded,
+                        total_bytes=total_bytes,
                     )
 
                     next_report += 1024**3
@@ -205,11 +226,107 @@ def download_verified(
         f"{destination.name}: SHA256 OK"
     )
 
+    progress(
+        f"DOWNLOAD_{progress_name}_DONE",
+        filename=destination.name,
+        downloaded_bytes=downloaded,
+        total_bytes=downloaded,
+    )
+
     return {
         "filename": destination.name,
         "bytes": downloaded,
         "sha256": actual_sha256,
     }
+
+
+def progress(
+    stage: str,
+    **details: Any,
+) -> None:
+    url = os.environ.get(
+        "CF_PROGRESS_URL",
+        "",
+    ).strip()
+
+    if not url:
+        log(
+            f"progress {stage}: "
+            "CF_PROGRESS_URL unavailable"
+        )
+        return
+
+    token = os.environ.get(
+        "CF_WORKER_TOKEN",
+        "",
+    ).strip()
+
+    body = {
+        "label":
+            os.environ.get(
+                "CF_LABEL",
+                "",
+            ),
+
+        "instance_id":
+            os.environ.get(
+                "CONTAINER_ID"
+            ),
+
+        "worker_version":
+            VERSION,
+
+        "stage":
+            stage,
+
+        **details,
+    }
+
+    encoded = json.dumps(
+        body
+    ).encode("utf-8")
+
+    for attempt in range(3):
+        try:
+            request = urllib.request.Request(
+                url,
+                data=encoded,
+                method="POST",
+                headers={
+                    "Content-Type":
+                        "application/json",
+
+                    "Authorization":
+                        f"Bearer {token}",
+                },
+            )
+
+            with urllib.request.urlopen(
+                request,
+                timeout=20,
+            ) as response:
+                response.read()
+
+            log(
+                f"progress: {stage}"
+            )
+
+            return
+
+        except Exception as exc:
+            log(
+                f"progress {stage} "
+                f"attempt {attempt + 1} "
+                f"failed: {exc!r}"
+            )
+
+            time.sleep(2)
+
+    # Progress reporting must never
+    # abort the actual generation.
+    log(
+        f"progress {stage}: giving up"
+    )
 
 
 def callback(
@@ -854,7 +971,11 @@ try:
         "Starting identity edit worker"
     )
 
+    progress("WORKER_STARTED")
+
     manifest = fetch_manifest()
+
+    progress("MANIFEST_LOADED")
 
     payload["edit_id"] = (
         manifest.get("edit_id")
@@ -918,6 +1039,11 @@ try:
             "CUDA is not available"
         )
 
+    progress(
+        "CUDA_READY",
+        message=torch.cuda.get_device_name(0),
+    )
+
     payload["device_name"] = (
         torch.cuda.get_device_name(0)
     )
@@ -957,6 +1083,7 @@ try:
                 / "diffusion_models"
                 / "flux-2-klein-9b-fp8.safetensors"
             ),
+            progress_name="FLUX",
         )
     )
 
@@ -972,6 +1099,7 @@ try:
                 / "text_encoders"
                 / "qwen_3_8b_fp8mixed.safetensors"
             ),
+            progress_name="QWEN",
         )
     )
 
@@ -987,6 +1115,7 @@ try:
                 / "vae"
                 / "full_encoder_small_decoder.safetensors"
             ),
+            progress_name="EDIT_VAE",
         )
     )
 
@@ -1012,6 +1141,7 @@ try:
                 / "input"
                 / anchor_filename
             ),
+            progress_name="ANCHOR",
         )
     )
 
@@ -1028,6 +1158,8 @@ try:
         "w",
         buffering=1,
     )
+
+    progress("COMFY_STARTING")
 
     process = subprocess.Popen(
         [
@@ -1056,9 +1188,13 @@ try:
 
     payload["comfyui_ok"] = True
 
+    progress("COMFY_READY")
+
     payload["nodes_checked"] = (
         check_nodes()
     )
+
+    progress("NODES_READY")
 
     prompt = build_prompt(
         anchor_filename=(
@@ -1074,6 +1210,8 @@ try:
 
     started = time.time()
 
+    progress("GENERATION_START")
+
     (
         prompt_id,
         history,
@@ -1081,16 +1219,26 @@ try:
         prompt
     )
 
+    progress("GENERATION_DONE")
+
     output_path = find_output(
         comfy_dir=comfy_dir,
         history=history,
     )
+
+    progress("OUTPUT_UPLOAD_START")
 
     output_bytes = upload_output(
         path=output_path,
         url=manifest[
             "output"
         ]["put_url"],
+    )
+
+    progress(
+        "OUTPUT_UPLOAD_DONE",
+        downloaded_bytes=output_bytes,
+        total_bytes=output_bytes,
     )
 
     payload.update(
@@ -1122,6 +1270,8 @@ try:
                 True,
         }
     )
+
+    progress("FINAL_CALLBACK_READY")
 
     log(
         "Identity edit completed"
