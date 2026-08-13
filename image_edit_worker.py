@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 COMFY_URL = "http://127.0.0.1:8188"
 
 
@@ -515,9 +515,11 @@ def build_prompt(
                     0,
                 ],
                 "upscale_method":
-                    "nearest-exact",
+                    "lanczos",
                 "megapixels":
                     1.0,
+                "resolution_steps":
+                    1,
             },
         },
 
