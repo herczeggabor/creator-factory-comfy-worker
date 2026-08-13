@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 COMFY_URL = "http://127.0.0.1:8188"
 
 
@@ -108,6 +108,7 @@ def download_verified(
     *,
     url: str,
     expected_sha256: str,
+    expected_bytes: int,
     destination: Path,
     progress_name: str,
 ) -> dict[str, Any]:
@@ -115,6 +116,10 @@ def download_verified(
         expected_sha256
         .strip()
         .lower()
+    )
+
+    expected_bytes = int(
+        expected_bytes
     )
 
     if (
@@ -127,6 +132,13 @@ def download_verified(
         raise RuntimeError(
             "Invalid expected SHA256 for "
             f"{destination.name}"
+        )
+
+    if expected_bytes <= 0:
+        raise RuntimeError(
+            "Invalid expected size for "
+            f"{destination.name}: "
+            f"{expected_bytes}"
         )
 
     destination.parent.mkdir(
@@ -142,130 +154,449 @@ def download_verified(
         missing_ok=True
     )
 
-    digest = hashlib.sha256()
-    downloaded = 0
-    next_report = 256 * 1024**2
-    last_progress_at = time.monotonic()
-    download_started_at = time.monotonic()
-
-    request = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent":
-                "creator-factory-identity-edit/"
-                + VERSION,
-        },
+    chunk_size = (
+        16 * 1024 * 1024
     )
 
-    log(
-        f"Downloading {destination.name}"
-    )
+    max_requests = 20
+    max_full_passes = 2
 
-    progress(
-        f"DOWNLOAD_{progress_name}_START",
-        filename=destination.name,
-    )
+    def hash_file(
+        path: Path,
+    ) -> str:
+        digest = hashlib.sha256()
 
-    with urllib.request.urlopen(
-        request,
-        timeout=180,
-    ) as response:
-
-        total_bytes = int(
-            response.headers.get(
-                "Content-Length",
-                "0",
-            )
-            or 0
-        )
-
-        with temporary.open("wb") as output:
+        with path.open("rb") as source:
             while True:
-                chunk = response.read(
-                    8 * 1024 * 1024
+                chunk = source.read(
+                    16 * 1024 * 1024
                 )
 
                 if not chunk:
                     break
 
-                output.write(chunk)
                 digest.update(chunk)
 
-                downloaded += len(chunk)
+        return digest.hexdigest()
 
-                now = time.monotonic()
-
-                if (
-                    downloaded >= next_report
-                    or now - last_progress_at >= 30
-                ):
-                    elapsed = max(
-                        now - download_started_at,
-                        0.001,
-                    )
-
-                    speed_mib_s = (
-                        downloaded
-                        / 1024
-                        / 1024
-                        / elapsed
-                    )
-
-                    log(
-                        f"{destination.name}: "
-                        f"{downloaded / 1024**3:.2f} GiB "
-                        f"at {speed_mib_s:.2f} MiB/s"
-                    )
-
-                    progress(
-                        f"DOWNLOAD_{progress_name}_PROGRESS",
-                        filename=destination.name,
-                        downloaded_bytes=downloaded,
-                        total_bytes=total_bytes,
-                        message=(
-                            f"{speed_mib_s:.2f} MiB/s"
-                        ),
-                    )
-
-                    last_progress_at = now
-
-                    while downloaded >= next_report:
-                        next_report += (
-                            256 * 1024**2
-                        )
-
-    actual_sha256 = digest.hexdigest()
-
-    if actual_sha256 != expected_sha256:
+    for full_pass in range(
+        1,
+        max_full_passes + 1,
+    ):
         temporary.unlink(
             missing_ok=True
         )
 
+        downloaded = 0
+        request_count = 0
+        started_at = time.monotonic()
+        last_progress_at = 0.0
+        next_report = (
+            256 * 1024 * 1024
+        )
+
+        progress(
+            f"DOWNLOAD_{progress_name}_START",
+            filename=destination.name,
+            downloaded_bytes=0,
+            total_bytes=expected_bytes,
+            message=(
+                f"pass {full_pass}/"
+                f"{max_full_passes}"
+            ),
+        )
+
+        while downloaded < expected_bytes:
+            request_count += 1
+
+            if request_count > max_requests:
+                raise RuntimeError(
+                    "Too many HTTP download "
+                    "attempts for "
+                    f"{destination.name}"
+                )
+
+            headers = {
+                "User-Agent":
+                    "creator-factory-"
+                    "identity-edit/"
+                    + VERSION,
+
+                # Never allow an intermediary
+                # to transform the payload.
+                "Accept-Encoding":
+                    "identity",
+            }
+
+            resume_from = downloaded
+
+            if resume_from > 0:
+                headers["Range"] = (
+                    f"bytes={resume_from}-"
+                )
+
+            request = urllib.request.Request(
+                url,
+                headers=headers,
+            )
+
+            progress(
+                f"DOWNLOAD_{progress_name}_CONNECT",
+                filename=destination.name,
+                downloaded_bytes=downloaded,
+                total_bytes=expected_bytes,
+                message=(
+                    f"request={request_count} "
+                    f"resume={resume_from}"
+                ),
+            )
+
+            try:
+                with urllib.request.urlopen(
+                    request,
+                    timeout=180,
+                ) as response:
+
+                    status = int(
+                        getattr(
+                            response,
+                            "status",
+                            200,
+                        )
+                    )
+
+                    content_range = (
+                        response.headers.get(
+                            "Content-Range",
+                            "",
+                        )
+                        or ""
+                    )
+
+                    if resume_from > 0:
+                        if status == 206:
+                            prefix = (
+                                f"bytes "
+                                f"{resume_from}-"
+                            )
+
+                            if not (
+                                content_range
+                                .startswith(prefix)
+                            ):
+                                raise RuntimeError(
+                                    "Unexpected "
+                                    "Content-Range: "
+                                    f"{content_range!r}"
+                                )
+
+                            if "/" in content_range:
+                                remote_total = int(
+                                    content_range
+                                    .rsplit(
+                                        "/",
+                                        1,
+                                    )[1]
+                                )
+
+                                if (
+                                    remote_total
+                                    != expected_bytes
+                                ):
+                                    raise RuntimeError(
+                                        "Remote total size "
+                                        "changed during "
+                                        "resume: "
+                                        f"{remote_total} != "
+                                        f"{expected_bytes}"
+                                    )
+
+                            mode = "ab"
+
+                        elif status == 200:
+                            # Server ignored Range.
+                            # Safest option is to
+                            # restart from byte zero
+                            # using this full response.
+                            log(
+                                "Server ignored Range; "
+                                "restarting current "
+                                "download from byte 0"
+                            )
+
+                            temporary.unlink(
+                                missing_ok=True
+                            )
+
+                            downloaded = 0
+                            resume_from = 0
+                            mode = "wb"
+
+                        else:
+                            raise RuntimeError(
+                                "Unexpected HTTP status "
+                                f"for resume: {status}"
+                            )
+
+                    else:
+                        if status != 200:
+                            raise RuntimeError(
+                                "Unexpected initial "
+                                "HTTP status: "
+                                f"{status}"
+                            )
+
+                        content_length = (
+                            response.headers.get(
+                                "Content-Length"
+                            )
+                        )
+
+                        if content_length:
+                            response_size = int(
+                                content_length
+                            )
+
+                            if (
+                                response_size
+                                != expected_bytes
+                            ):
+                                raise RuntimeError(
+                                    "Initial HTTP "
+                                    "Content-Length "
+                                    "does not match S3 "
+                                    "manifest: "
+                                    f"{response_size} != "
+                                    f"{expected_bytes}"
+                                )
+
+                        mode = "wb"
+
+                    with temporary.open(
+                        mode
+                    ) as output:
+                        while True:
+                            chunk = response.read(
+                                chunk_size
+                            )
+
+                            if not chunk:
+                                break
+
+                            output.write(chunk)
+                            downloaded += len(
+                                chunk
+                            )
+
+                            if (
+                                downloaded
+                                > expected_bytes
+                            ):
+                                raise RuntimeError(
+                                    "Downloaded more "
+                                    "bytes than expected"
+                                )
+
+                            now = (
+                                time.monotonic()
+                            )
+
+                            if (
+                                downloaded
+                                >= next_report
+                                or
+                                now
+                                - last_progress_at
+                                >= 30
+                            ):
+                                elapsed = max(
+                                    now
+                                    - started_at,
+                                    0.001,
+                                )
+
+                                speed_mib_s = (
+                                    downloaded
+                                    / 1024
+                                    / 1024
+                                    / elapsed
+                                )
+
+                                progress(
+                                    f"DOWNLOAD_{progress_name}_PROGRESS",
+                                    filename=(
+                                        destination.name
+                                    ),
+                                    downloaded_bytes=(
+                                        downloaded
+                                    ),
+                                    total_bytes=(
+                                        expected_bytes
+                                    ),
+                                    message=(
+                                        f"{speed_mib_s:.2f} "
+                                        "MiB/s"
+                                    ),
+                                )
+
+                                last_progress_at = (
+                                    now
+                                )
+
+                                while (
+                                    downloaded
+                                    >= next_report
+                                ):
+                                    next_report += (
+                                        256
+                                        * 1024
+                                        * 1024
+                                    )
+
+                if downloaded < expected_bytes:
+                    progress(
+                        f"DOWNLOAD_{progress_name}_RESUME",
+                        filename=destination.name,
+                        downloaded_bytes=downloaded,
+                        total_bytes=expected_bytes,
+                        message=(
+                            "clean EOF before "
+                            "expected size"
+                        ),
+                    )
+
+                    time.sleep(2)
+
+                    continue
+
+            except Exception as exc:
+                progress(
+                    f"DOWNLOAD_{progress_name}_RETRY",
+                    filename=destination.name,
+                    downloaded_bytes=downloaded,
+                    total_bytes=expected_bytes,
+                    message=(
+                        f"{type(exc).__name__}: "
+                        f"{exc}"
+                    )[:500],
+                )
+
+                if request_count >= max_requests:
+                    raise
+
+                time.sleep(
+                    min(
+                        2 ** min(
+                            request_count,
+                            4,
+                        ),
+                        20,
+                    )
+                )
+
+                continue
+
+        actual_size = (
+            temporary.stat().st_size
+        )
+
+        if actual_size != expected_bytes:
+            raise RuntimeError(
+                "Downloaded size mismatch for "
+                f"{destination.name}: "
+                f"expected={expected_bytes}, "
+                f"actual={actual_size}"
+            )
+
+        progress(
+            f"VERIFY_{progress_name}_START",
+            filename=destination.name,
+            downloaded_bytes=actual_size,
+            total_bytes=expected_bytes,
+        )
+
+        actual_sha256 = hash_file(
+            temporary
+        )
+
+        if (
+            actual_sha256
+            == expected_sha256
+        ):
+            temporary.replace(
+                destination
+            )
+
+            progress(
+                f"DOWNLOAD_{progress_name}_DONE",
+                filename=destination.name,
+                downloaded_bytes=(
+                    expected_bytes
+                ),
+                total_bytes=(
+                    expected_bytes
+                ),
+                message="SHA256 OK",
+            )
+
+            log(
+                f"{destination.name}: "
+                "size + SHA256 OK"
+            )
+
+            return {
+                "filename":
+                    destination.name,
+
+                "bytes":
+                    expected_bytes,
+
+                "sha256":
+                    actual_sha256,
+
+                "http_requests":
+                    request_count,
+
+                "full_pass":
+                    full_pass,
+            }
+
+        progress(
+            f"VERIFY_{progress_name}_FAILED",
+            filename=destination.name,
+            downloaded_bytes=actual_size,
+            total_bytes=expected_bytes,
+            message=(
+                f"expected={expected_sha256} "
+                f"actual={actual_sha256}"
+            )[:500],
+        )
+
+        if (
+            full_pass
+            < max_full_passes
+        ):
+            log(
+                "Full-size download had "
+                "wrong SHA256; restarting "
+                f"{destination.name} once"
+            )
+
+            time.sleep(3)
+            continue
+
         raise RuntimeError(
-            "SHA256 mismatch for "
+            "SHA256 mismatch after "
+            f"{max_full_passes} full "
+            "download passes for "
             f"{destination.name}: "
             f"expected={expected_sha256}, "
             f"actual={actual_sha256}"
         )
 
-    temporary.replace(destination)
-
-    log(
-        f"{destination.name}: SHA256 OK"
+    raise RuntimeError(
+        "Unexpected downloader state"
     )
-
-    progress(
-        f"DOWNLOAD_{progress_name}_DONE",
-        filename=destination.name,
-        downloaded_bytes=downloaded,
-        total_bytes=downloaded,
-    )
-
-    return {
-        "filename": destination.name,
-        "bytes": downloaded,
-        "sha256": actual_sha256,
-    }
 
 
 def progress(
@@ -1107,6 +1438,9 @@ try:
             expected_sha256=(
                 models["flux"]["sha256"]
             ),
+            expected_bytes=(
+                models["flux"]["bytes"]
+            ),
             destination=(
                 comfy_dir
                 / "models"
@@ -1123,6 +1457,9 @@ try:
             expected_sha256=(
                 models["qwen"]["sha256"]
             ),
+            expected_bytes=(
+                models["qwen"]["bytes"]
+            ),
             destination=(
                 comfy_dir
                 / "models"
@@ -1138,6 +1475,9 @@ try:
             url=models["edit_vae"]["url"],
             expected_sha256=(
                 models["edit_vae"]["sha256"]
+            ),
+            expected_bytes=(
+                models["edit_vae"]["bytes"]
             ),
             destination=(
                 comfy_dir
@@ -1165,6 +1505,11 @@ try:
                 manifest[
                     "anchor"
                 ]["sha256"]
+            ),
+            expected_bytes=(
+                manifest[
+                    "anchor"
+                ]["bytes"]
             ),
             destination=(
                 comfy_dir
