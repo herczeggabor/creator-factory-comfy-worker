@@ -38,6 +38,6 @@ RUN /venv/main/bin/python \
 
 LABEL \
   org.opencontainers.image.description="Creator Factory FLUX.2 Klein 9B identity edit worker" \
-  org.opencontainers.image.version="0.4.2"
+  org.opencontainers.image.version="0.4.3"
 
 WORKDIR /opt/workspace-internal

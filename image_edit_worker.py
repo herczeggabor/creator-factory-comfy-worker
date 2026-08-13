@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 COMFY_URL = "http://127.0.0.1:8188"
 
 
@@ -144,7 +144,9 @@ def download_verified(
 
     digest = hashlib.sha256()
     downloaded = 0
-    next_report = 1024**3
+    next_report = 256 * 1024**2
+    last_progress_at = time.monotonic()
+    download_started_at = time.monotonic()
 
     request = urllib.request.Request(
         url,
@@ -191,10 +193,28 @@ def download_verified(
 
                 downloaded += len(chunk)
 
-                if downloaded >= next_report:
+                now = time.monotonic()
+
+                if (
+                    downloaded >= next_report
+                    or now - last_progress_at >= 30
+                ):
+                    elapsed = max(
+                        now - download_started_at,
+                        0.001,
+                    )
+
+                    speed_mib_s = (
+                        downloaded
+                        / 1024
+                        / 1024
+                        / elapsed
+                    )
+
                     log(
                         f"{destination.name}: "
-                        f"{downloaded / 1024**3:.1f} GiB"
+                        f"{downloaded / 1024**3:.2f} GiB "
+                        f"at {speed_mib_s:.2f} MiB/s"
                     )
 
                     progress(
@@ -202,9 +222,17 @@ def download_verified(
                         filename=destination.name,
                         downloaded_bytes=downloaded,
                         total_bytes=total_bytes,
+                        message=(
+                            f"{speed_mib_s:.2f} MiB/s"
+                        ),
                     )
 
-                    next_report += 1024**3
+                    last_progress_at = now
+
+                    while downloaded >= next_report:
+                        next_report += (
+                            256 * 1024**2
+                        )
 
     actual_sha256 = digest.hexdigest()
 
