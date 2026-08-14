@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 COMFY_URL = "http://127.0.0.1:8188"
 
 
@@ -846,7 +846,7 @@ def check_nodes() -> list[str]:
 
 def build_prompt(
     *,
-    anchor_filename: str,
+    reference_filenames: list[str],
     instruction: str,
     width: int,
     height: int,
@@ -854,37 +854,16 @@ def build_prompt(
     filename_prefix: str,
 ) -> dict[str, Any]:
 
-    # FLUX.2 Klein distilled single-reference
-    # image editing, but with an explicit
-    # target output canvas for lifestyle content.
+    if not (
+        1 <= len(reference_filenames) <= 4
+    ):
+        raise RuntimeError(
+            "reference_filenames must contain "
+            "between 1 and 4 images"
+        )
 
-    return {
+    graph: dict[str, Any] = {
         "1": {
-            "class_type": "LoadImage",
-            "inputs": {
-                "image":
-                    anchor_filename,
-            },
-        },
-
-        "2": {
-            "class_type":
-                "ImageScaleToTotalPixels",
-            "inputs": {
-                "image": [
-                    "1",
-                    0,
-                ],
-                "upscale_method":
-                    "lanczos",
-                "megapixels":
-                    1.0,
-                "resolution_steps":
-                    1,
-            },
-        },
-
-        "4": {
             "class_type":
                 "UNETLoader",
             "inputs": {
@@ -895,7 +874,7 @@ def build_prompt(
             },
         },
 
-        "5": {
+        "2": {
             "class_type":
                 "CLIPLoader",
             "inputs": {
@@ -908,7 +887,7 @@ def build_prompt(
             },
         },
 
-        "6": {
+        "3": {
             "class_type":
                 "VAELoader",
             "inputs": {
@@ -917,12 +896,12 @@ def build_prompt(
             },
         },
 
-        "7": {
+        "4": {
             "class_type":
                 "CLIPTextEncode",
             "inputs": {
                 "clip": [
-                    "5",
+                    "2",
                     0,
                 ],
                 "text":
@@ -930,182 +909,254 @@ def build_prompt(
             },
         },
 
-        "8": {
+        "5": {
             "class_type":
                 "ConditioningZeroOut",
             "inputs": {
                 "conditioning": [
-                    "7",
+                    "4",
                     0,
                 ],
             },
         },
+    }
 
-        "9": {
+    positive_source = "4"
+    negative_source = "5"
+
+    for index, filename in enumerate(
+        reference_filenames,
+        start=1,
+    ):
+        base = (
+            100
+            + index * 10
+        )
+
+        load_id = str(
+            base + 1
+        )
+
+        scale_id = str(
+            base + 2
+        )
+
+        encode_id = str(
+            base + 3
+        )
+
+        positive_ref_id = str(
+            base + 4
+        )
+
+        negative_ref_id = str(
+            base + 5
+        )
+
+        graph[load_id] = {
+            "class_type":
+                "LoadImage",
+            "inputs": {
+                "image":
+                    filename,
+            },
+        }
+
+        graph[scale_id] = {
+            "class_type":
+                "ImageScaleToTotalPixels",
+            "inputs": {
+                "image": [
+                    load_id,
+                    0,
+                ],
+                "upscale_method":
+                    "lanczos",
+                "megapixels":
+                    1.0,
+                "resolution_steps":
+                    1,
+            },
+        }
+
+        graph[encode_id] = {
             "class_type":
                 "VAEEncode",
             "inputs": {
                 "pixels": [
-                    "2",
+                    scale_id,
                     0,
                 ],
                 "vae": [
-                    "6",
+                    "3",
                     0,
                 ],
             },
-        },
+        }
 
-        "10": {
+        graph[positive_ref_id] = {
             "class_type":
                 "ReferenceLatent",
             "inputs": {
                 "conditioning": [
-                    "7",
+                    positive_source,
                     0,
                 ],
                 "latent": [
-                    "9",
+                    encode_id,
                     0,
                 ],
             },
-        },
+        }
 
-        "11": {
+        graph[negative_ref_id] = {
             "class_type":
                 "ReferenceLatent",
             "inputs": {
                 "conditioning": [
-                    "8",
+                    negative_source,
                     0,
                 ],
                 "latent": [
-                    "9",
+                    encode_id,
                     0,
                 ],
             },
-        },
+        }
 
-        "12": {
-            "class_type":
-                "CFGGuider",
-            "inputs": {
-                "model": [
-                    "4",
-                    0,
-                ],
-                "positive": [
-                    "10",
-                    0,
-                ],
-                "negative": [
-                    "11",
-                    0,
-                ],
-                "cfg":
-                    1.0,
-            },
-        },
+        positive_source = (
+            positive_ref_id
+        )
 
-        "13": {
-            "class_type":
-                "RandomNoise",
-            "inputs": {
-                "noise_seed":
-                    seed,
-            },
-        },
+        negative_source = (
+            negative_ref_id
+        )
 
-        "14": {
-            "class_type":
-                "KSamplerSelect",
-            "inputs": {
-                "sampler_name":
-                    "euler",
+    graph.update(
+        {
+            "20": {
+                "class_type":
+                    "CFGGuider",
+                "inputs": {
+                    "model": [
+                        "1",
+                        0,
+                    ],
+                    "positive": [
+                        positive_source,
+                        0,
+                    ],
+                    "negative": [
+                        negative_source,
+                        0,
+                    ],
+                    "cfg":
+                        1.0,
+                },
             },
-        },
 
-        "15": {
-            "class_type":
-                "Flux2Scheduler",
-            "inputs": {
-                "steps":
-                    4,
-                "width":
-                    width,
-                "height":
-                    height,
+            "21": {
+                "class_type":
+                    "RandomNoise",
+                "inputs": {
+                    "noise_seed":
+                        seed,
+                },
             },
-        },
 
-        "16": {
-            "class_type":
-                "EmptyFlux2LatentImage",
-            "inputs": {
-                "width":
-                    width,
-                "height":
-                    height,
-                "batch_size":
-                    1,
+            "22": {
+                "class_type":
+                    "KSamplerSelect",
+                "inputs": {
+                    "sampler_name":
+                        "euler",
+                },
             },
-        },
 
-        "17": {
-            "class_type":
-                "SamplerCustomAdvanced",
-            "inputs": {
-                "noise": [
-                    "13",
-                    0,
-                ],
-                "guider": [
-                    "12",
-                    0,
-                ],
-                "sampler": [
-                    "14",
-                    0,
-                ],
-                "sigmas": [
-                    "15",
-                    0,
-                ],
-                "latent_image": [
-                    "16",
-                    0,
-                ],
+            "23": {
+                "class_type":
+                    "Flux2Scheduler",
+                "inputs": {
+                    "steps":
+                        4,
+                    "width":
+                        width,
+                    "height":
+                        height,
+                },
             },
-        },
 
-        "18": {
-            "class_type":
-                "VAEDecode",
-            "inputs": {
-                "samples": [
-                    "17",
-                    0,
-                ],
-                "vae": [
-                    "6",
-                    0,
-                ],
+            "24": {
+                "class_type":
+                    "EmptyFlux2LatentImage",
+                "inputs": {
+                    "width":
+                        width,
+                    "height":
+                        height,
+                    "batch_size":
+                        1,
+                },
             },
-        },
 
-        "19": {
-            "class_type":
-                "SaveImage",
-            "inputs": {
-                "images": [
-                    "18",
-                    0,
-                ],
-                "filename_prefix":
-                    filename_prefix,
+            "25": {
+                "class_type":
+                    "SamplerCustomAdvanced",
+                "inputs": {
+                    "noise": [
+                        "21",
+                        0,
+                    ],
+                    "guider": [
+                        "20",
+                        0,
+                    ],
+                    "sampler": [
+                        "22",
+                        0,
+                    ],
+                    "sigmas": [
+                        "23",
+                        0,
+                    ],
+                    "latent_image": [
+                        "24",
+                        0,
+                    ],
+                },
             },
-        },
-    }
+
+            "26": {
+                "class_type":
+                    "VAEDecode",
+                "inputs": {
+                    "samples": [
+                        "25",
+                        0,
+                    ],
+                    "vae": [
+                        "3",
+                        0,
+                    ],
+                },
+            },
+
+            "27": {
+                "class_type":
+                    "SaveImage",
+                "inputs": {
+                    "images": [
+                        "26",
+                        0,
+                    ],
+                    "filename_prefix":
+                        filename_prefix,
+                },
+            },
+        }
+    )
+
+    return graph
 
 
 def run_prompt(
@@ -1199,7 +1250,7 @@ def find_output(
     images = (
         outputs
         .get(
-            "19",
+            "27",
             {},
         )
         .get(
@@ -1444,38 +1495,73 @@ try:
                     f"missing {field}"
                 )
 
-        anchor_type = item[
-            "source_anchor_type"
-        ]
-
-        anchor = anchors.get(
-            anchor_type
+        reference_keys = (
+            item.get(
+                "reference_keys"
+            )
+            or [
+                item[
+                    "source_anchor_type"
+                ]
+            ]
         )
 
-        if not isinstance(
-            anchor,
-            dict,
+        if (
+            not isinstance(
+                reference_keys,
+                list,
+            )
+            or not (
+                1
+                <= len(reference_keys)
+                <= 4
+            )
         ):
             raise RuntimeError(
-                f"Item {index} "
-                f"anchor missing: "
-                f"{anchor_type}"
+                f"Item {index}: "
+                "reference_keys must "
+                "contain 1..4 items"
             )
 
-        for field in (
-            "url",
-            "sha256",
-            "bytes",
-            "asset_id",
+        if len(
+            set(reference_keys)
+        ) != len(reference_keys):
+            raise RuntimeError(
+                f"Item {index}: "
+                "duplicate reference key"
+            )
+
+        for reference_key in (
+            reference_keys
         ):
-            if not anchor.get(
-                field
+            anchor = anchors.get(
+                reference_key
+            )
+
+            if not isinstance(
+                anchor,
+                dict,
             ):
                 raise RuntimeError(
-                    f"Anchor "
-                    f"{anchor_type} "
-                    f"missing {field}"
+                    f"Item {index} "
+                    f"reference missing: "
+                    f"{reference_key}"
                 )
+
+            for field in (
+                "url",
+                "sha256",
+                "bytes",
+                "asset_id",
+            ):
+                if not anchor.get(
+                    field
+                ):
+                    raise RuntimeError(
+                        f"Reference "
+                        f"{reference_key} "
+                        f"missing {field}"
+                    )
 
         width = int(
             item["width"]
@@ -1674,14 +1760,24 @@ try:
 
     # Download each unique canonical
     # reference only once per rental.
-    used_anchor_types = {
-        str(
-            item[
-                "source_anchor_type"
+    used_anchor_types: set[str] = set()
+
+    for item in items:
+        reference_keys = (
+            item.get(
+                "reference_keys"
+            )
+            or [
+                item[
+                    "source_anchor_type"
+                ]
             ]
         )
-        for item in items
-    }
+
+        used_anchor_types.update(
+            str(key)
+            for key in reference_keys
+        )
 
     local_anchors = {}
 
@@ -1806,6 +1902,18 @@ try:
             ]
         )
 
+        reference_keys = [
+            str(key)
+            for key in (
+                item.get(
+                    "reference_keys"
+                )
+                or [
+                    anchor_type
+                ]
+            )
+        ]
+
         result: dict[str, Any] = {
             "index":
                 position,
@@ -1820,6 +1928,9 @@ try:
 
             "source_anchor_type":
                 anchor_type,
+
+            "reference_keys":
+                reference_keys,
 
             "source_asset_id":
                 anchors[
@@ -1873,11 +1984,13 @@ try:
             )
 
             prompt = build_prompt(
-                anchor_filename=(
+                reference_filenames=[
                     local_anchors[
-                        anchor_type
+                        reference_key
                     ]
-                ),
+                    for reference_key
+                    in reference_keys
+                ],
                 instruction=(
                     item[
                         "instruction"

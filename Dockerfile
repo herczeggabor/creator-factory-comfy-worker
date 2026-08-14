@@ -42,6 +42,6 @@ RUN /venv/main/bin/python \
 
 LABEL \
   org.opencontainers.image.description="Creator Factory FLUX.2 Klein 9B generation workers" \
-  org.opencontainers.image.version="0.5.0"
+  org.opencontainers.image.version="0.6.0"
 
 WORKDIR /opt/workspace-internal
