@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import socket
+import shutil
 import subprocess
 import sys
 import time
@@ -12,8 +13,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from PIL import Image, ImageFilter
 
-VERSION = "0.6.0"
+
+VERSION = "0.7.0"
 COMFY_URL = "http://127.0.0.1:8188"
 
 
@@ -797,7 +800,11 @@ def wait_for_comfy(
     )
 
 
-def check_nodes() -> list[str]:
+
+def check_nodes(
+    *,
+    require_sam: bool = False,
+) -> list[str]:
     required = [
         "LoadImage",
         "ImageScaleToTotalPixels",
@@ -818,6 +825,15 @@ def check_nodes() -> list[str]:
         "SaveImage",
     ]
 
+    if require_sam:
+        required.extend(
+            [
+                "CheckpointLoaderSimple",
+                "SAM3_Detect",
+                "MaskToImage",
+            ]
+        )
+
     missing = []
 
     for node in required:
@@ -830,15 +846,21 @@ def check_nodes() -> list[str]:
             )
 
             if not info:
-                missing.append(node)
+                missing.append(
+                    node
+                )
 
         except Exception:
-            missing.append(node)
+            missing.append(
+                node
+            )
 
     if missing:
         raise RuntimeError(
             "Missing ComfyUI core nodes: "
-            + ", ".join(missing)
+            + ", ".join(
+                missing
+            )
         )
 
     return required
@@ -1236,12 +1258,13 @@ def run_prompt(
     )
 
 
+
 def find_output(
     *,
     comfy_dir: Path,
     history: dict[str, Any],
+    save_node_id: str = "27",
 ) -> Path:
-
     outputs = history.get(
         "outputs",
         {},
@@ -1250,7 +1273,7 @@ def find_output(
     images = (
         outputs
         .get(
-            "27",
+            save_node_id,
             {},
         )
         .get(
@@ -1261,7 +1284,8 @@ def find_output(
 
     if not images:
         raise RuntimeError(
-            "SaveImage returned no image"
+            "SaveImage returned no image "
+            f"for node {save_node_id}"
         )
 
     item = images[0]
@@ -1282,6 +1306,233 @@ def find_output(
         )
 
     return path
+
+
+
+def build_sam_mask_prompt(
+    *,
+    candidate_filename: str,
+    sam_prompt: str,
+    filename_prefix: str,
+) -> dict[str, Any]:
+    return {
+        "1": {
+            "class_type":
+                "CheckpointLoaderSimple",
+
+            "inputs": {
+                "ckpt_name":
+                    "sam3.1_multiplex_fp16.safetensors",
+            },
+        },
+
+        "2": {
+            "class_type":
+                "CLIPTextEncode",
+
+            "inputs": {
+                "clip": [
+                    "1",
+                    1,
+                ],
+
+                "text":
+                    sam_prompt,
+            },
+        },
+
+        "3": {
+            "class_type":
+                "LoadImage",
+
+            "inputs": {
+                "image":
+                    candidate_filename,
+            },
+        },
+
+        "4": {
+            "class_type":
+                "SAM3_Detect",
+
+            "inputs": {
+                "model": [
+                    "1",
+                    0,
+                ],
+
+                "image": [
+                    "3",
+                    0,
+                ],
+
+                "conditioning": [
+                    "2",
+                    0,
+                ],
+
+                "threshold":
+                    0.5,
+
+                "refine_iterations":
+                    2,
+
+                "individual_masks":
+                    False,
+            },
+        },
+
+        "5": {
+            "class_type":
+                "MaskToImage",
+
+            "inputs": {
+                "mask": [
+                    "4",
+                    0,
+                ],
+            },
+        },
+
+        "6": {
+            "class_type":
+                "SaveImage",
+
+            "inputs": {
+                "images": [
+                    "5",
+                    0,
+                ],
+
+                "filename_prefix":
+                    filename_prefix,
+            },
+        },
+    }
+
+
+def composite_plate(
+    *,
+    plate_path: Path,
+    candidate_path: Path,
+    mask_path: Path,
+    output_path: Path,
+    dilation_px: int = 4,
+    blur_px: float = 2.0,
+) -> dict[str, Any]:
+    with Image.open(
+        plate_path
+    ) as image:
+        plate = image.convert(
+            "RGB"
+        )
+
+    with Image.open(
+        candidate_path
+    ) as image:
+        candidate = image.convert(
+            "RGB"
+        )
+
+    with Image.open(
+        mask_path
+    ) as image:
+        mask = image.convert(
+            "L"
+        )
+
+    if candidate.size != plate.size:
+        raise RuntimeError(
+            "Candidate/plate dimension mismatch: "
+            f"{candidate.size} != {plate.size}"
+        )
+
+    if mask.size != plate.size:
+        mask = mask.resize(
+            plate.size,
+            Image.Resampling.BILINEAR,
+        )
+
+    mask = mask.point(
+        lambda value:
+            255
+            if value >= 128
+            else 0
+    )
+
+    dilation_px = max(
+        0,
+        int(
+            dilation_px
+        ),
+    )
+
+    if dilation_px > 0:
+        kernel_size = (
+            dilation_px * 2
+            + 1
+        )
+
+        mask = mask.filter(
+            ImageFilter.MaxFilter(
+                kernel_size
+            )
+        )
+
+    blur_px = max(
+        0.0,
+        float(
+            blur_px
+        ),
+    )
+
+    if blur_px > 0:
+        mask = mask.filter(
+            ImageFilter.GaussianBlur(
+                radius=
+                    blur_px
+            )
+        )
+
+    final = Image.composite(
+        candidate,
+        plate,
+        mask,
+    )
+
+    output_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    final.save(
+        output_path,
+        format="PNG",
+        compress_level=6,
+    )
+
+    return {
+        "plate_size":
+            list(
+                plate.size
+            ),
+
+        "candidate_size":
+            list(
+                candidate.size
+            ),
+
+        "mask_size":
+            list(
+                mask.size
+            ),
+
+        "dilation_px":
+            dilation_px,
+
+        "blur_px":
+            blur_px,
+    }
 
 
 def upload_output(
@@ -1422,6 +1673,17 @@ try:
             "Manifest anchors missing"
         )
 
+    needs_plate_composite = any(
+        str(
+            item.get(
+                "composite_mode"
+            )
+            or ""
+        )
+        == "PLATE_PRESERVE"
+        for item in items
+    )
+
     models = manifest.get(
         "models"
     )
@@ -1434,10 +1696,19 @@ try:
             "Manifest models missing"
         )
 
-    for model_name in (
+    required_model_names = [
         "flux",
         "qwen",
         "edit_vae",
+    ]
+
+    if needs_plate_composite:
+        required_model_names.append(
+            "sam3"
+        )
+
+    for model_name in (
+        required_model_names
     ):
         model = models.get(
             model_name
@@ -1562,6 +1833,48 @@ try:
                         f"{reference_key} "
                         f"missing {field}"
                     )
+
+        if (
+            str(
+                item.get(
+                    "composite_mode"
+                )
+                or ""
+            )
+            == "PLATE_PRESERVE"
+        ):
+            plate_reference_key = str(
+                item.get(
+                    "plate_reference_key"
+                )
+                or ""
+            )
+
+            if not plate_reference_key:
+                raise RuntimeError(
+                    "PLATE_PRESERVE item missing "
+                    "plate_reference_key"
+                )
+
+            if (
+                plate_reference_key
+                not in reference_keys
+            ):
+                raise RuntimeError(
+                    "plate_reference_key must "
+                    "also appear in reference_keys"
+                )
+
+            if not str(
+                item.get(
+                    "sam_prompt"
+                )
+                or ""
+            ).strip():
+                raise RuntimeError(
+                    "PLATE_PRESERVE item missing "
+                    "sam_prompt"
+                )
 
         width = int(
             item["width"]
@@ -1754,6 +2067,34 @@ try:
         )
     )
 
+    if needs_plate_composite:
+        downloads.append(
+            download_verified(
+                url=models[
+                    "sam3"
+                ]["url"],
+
+                expected_sha256=models[
+                    "sam3"
+                ]["sha256"],
+
+                expected_bytes=models[
+                    "sam3"
+                ]["bytes"],
+
+                destination=(
+                    comfy_dir
+                    / "models"
+                    / "checkpoints"
+                    / "sam3.1_multiplex_"
+                      "fp16.safetensors"
+                ),
+
+                progress_name=
+                    "SAM3",
+            )
+        )
+
     payload[
         "model_downloads"
     ] = downloads
@@ -1875,7 +2216,10 @@ try:
 
     payload[
         "nodes_checked"
-    ] = check_nodes()
+    ] = check_nodes(
+        require_sam=
+            needs_plate_composite,
+    )
 
     progress(
         "NODES_READY"
@@ -2025,10 +2369,205 @@ try:
                 prompt
             )
 
-            output_path = find_output(
+            candidate_path = find_output(
                 comfy_dir=comfy_dir,
                 history=history,
             )
+
+            output_path = (
+                candidate_path
+            )
+
+            result[
+                "prompt_id"
+            ] = prompt_id
+
+            result[
+                "candidate_prompt_id"
+            ] = prompt_id
+
+            if (
+                str(
+                    item.get(
+                        "composite_mode"
+                    )
+                    or ""
+                )
+                == "PLATE_PRESERVE"
+            ):
+                progress(
+                    "ITEM_SEGMENTING",
+                    message=(
+                        f"{position}/"
+                        f"{len(items)} "
+                        f"{item['scene_id']}"
+                    ),
+                )
+
+                candidate_input_name = (
+                    "creator_factory_"
+                    "candidate_"
+                    + asset_id.replace(
+                        "-",
+                        "",
+                    )[:12]
+                    + ".png"
+                )
+
+                candidate_input_path = (
+                    comfy_dir
+                    / "input"
+                    / candidate_input_name
+                )
+
+                shutil.copy2(
+                    candidate_path,
+                    candidate_input_path,
+                )
+
+                mask_prefix = (
+                    "creator_factory_"
+                    "mask_"
+                    + asset_id.replace(
+                        "-",
+                        "",
+                    )[:12]
+                )
+
+                sam_graph = (
+                    build_sam_mask_prompt(
+                        candidate_filename=
+                            candidate_input_name,
+
+                        sam_prompt=
+                            str(
+                                item.get(
+                                    "sam_prompt"
+                                )
+                                or "human"
+                            ),
+
+                        filename_prefix=
+                            mask_prefix,
+                    )
+                )
+
+                (
+                    sam_prompt_id,
+                    sam_history,
+                ) = run_prompt(
+                    sam_graph
+                )
+
+                mask_path = find_output(
+                    comfy_dir=
+                        comfy_dir,
+
+                    history=
+                        sam_history,
+
+                    save_node_id=
+                        "6",
+                )
+
+                plate_reference_key = str(
+                    item[
+                        "plate_reference_key"
+                    ]
+                )
+
+                plate_path = (
+                    comfy_dir
+                    / "input"
+                    / local_anchors[
+                        plate_reference_key
+                    ]
+                )
+
+                final_path = (
+                    comfy_dir
+                    / "output"
+                    / (
+                        "creator_factory_"
+                        "plate_composite_"
+                        + asset_id.replace(
+                            "-",
+                            "",
+                        )[:12]
+                        + ".png"
+                    )
+                )
+
+                progress(
+                    "ITEM_COMPOSITING",
+                    message=(
+                        f"{position}/"
+                        f"{len(items)} "
+                        f"{item['scene_id']}"
+                    ),
+                )
+
+                composite_info = (
+                    composite_plate(
+                        plate_path=
+                            plate_path,
+
+                        candidate_path=
+                            candidate_path,
+
+                        mask_path=
+                            mask_path,
+
+                        output_path=
+                            final_path,
+
+                        dilation_px=
+                            int(
+                                (
+                                    item.get(
+                                        "recipe"
+                                    )
+                                    or {}
+                                ).get(
+                                    "mask_dilate_px",
+                                    4,
+                                )
+                            ),
+
+                        blur_px=
+                            float(
+                                (
+                                    item.get(
+                                        "recipe"
+                                    )
+                                    or {}
+                                ).get(
+                                    "mask_blur_px",
+                                    2.0,
+                                )
+                            ),
+                    )
+                )
+
+                output_path = (
+                    final_path
+                )
+
+                result[
+                    "sam_prompt_id"
+                ] = sam_prompt_id
+
+                result[
+                    "composite_mode"
+                ] = "PLATE_PRESERVE"
+
+                result[
+                    "plate_reference_key"
+                ] = plate_reference_key
+
+                result[
+                    "composite_info"
+                ] = composite_info
 
             output_bytes = (
                 upload_output(
@@ -2038,10 +2577,6 @@ try:
                     ],
                 )
             )
-
-            result[
-                "prompt_id"
-            ] = prompt_id
 
             result[
                 "output_bytes"
